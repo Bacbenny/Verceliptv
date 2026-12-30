@@ -108,7 +108,7 @@ DEKIKI_M3U_URL = os.environ.get(
     "DEKIKI_M3U_URL",
     "https://raw.githubusercontent.com/Bacbenny/Verceliptv/refs/heads/main/dekiki",
 )
-EPG_URL = os.environ.get("EPG_URL", "https://lichphatsong.io.vn/epg.xml")
+EPG_URL = os.environ.get("EPG_URL", "https://epg.io.vn/epg.xml")
 
 # ─── Shared config ────────────────────────────────────────────────────────────
 VN_TZ                = timezone(timedelta(hours=7))
