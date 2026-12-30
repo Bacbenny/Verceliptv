@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import html
 import ipaddress
 import json
@@ -12,7 +13,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
-import cloudscraper
 import certifi
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -22,8 +22,8 @@ from urllib3.util.retry import Retry
 
 app = Flask(__name__)
 
-_PLAYLIST_CACHE_CONTROL = "public, max-age=0, s-maxage=30, stale-while-revalidate=120, must-revalidate"
-_PLAYLIST_EDGE_CONTROL = "public, s-maxage=30, stale-while-revalidate=120"
+_PLAYLIST_CACHE_CONTROL = "public, max-age=0, s-maxage=15, stale-while-revalidate=15, must-revalidate"
+_PLAYLIST_EDGE_CONTROL = "public, s-maxage=15, stale-while-revalidate=15"
 _STATUS_CACHE_CONTROL = "no-store, no-cache, max-age=0, private"
 
 
@@ -86,7 +86,7 @@ GIOVANG_DETAIL_WINDOW_SECONDS = max(
     0, int(os.environ.get("GIOVANG_DETAIL_WINDOW_SECONDS", "21600"))
 )  # fetch upcoming/live fixture details only inside this window
 GIOVANG_DETAIL_CACHE_TTL = max(
-    30, int(os.environ.get("GIOVANG_DETAIL_CACHE_TTL", "300"))
+    30, int(os.environ.get("GIOVANG_DETAIL_CACHE_TTL", "60"))
 )  # refresh eligible details with the playlist cache
 
 # ─── Persistent playlist cache (Cloudflare KV) ────────────────────────────────
@@ -97,7 +97,7 @@ CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
 CLOUDFLARE_KV_NAMESPACE_ID = os.environ.get("CLOUDFLARE_KV_NAMESPACE_ID", "")
 CLOUDFLARE_KV_PREFIX = os.environ.get("CLOUDFLARE_KV_PREFIX", "verceliptv:")
 CLOUDFLARE_KV_TIMEOUT = float(os.environ.get("CLOUDFLARE_KV_TIMEOUT", "3"))
-CLOUDFLARE_KV_MAX_AGE = int(os.environ.get("CLOUDFLARE_KV_MAX_AGE", "1800"))
+CLOUDFLARE_KV_MAX_AGE = int(os.environ.get("CLOUDFLARE_KV_MAX_AGE", "86400"))
 CLOUDFLARE_KV_BASE_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}"
     f"/storage/kv/namespaces/{CLOUDFLARE_KV_NAMESPACE_ID}/values"
@@ -114,8 +114,10 @@ EPG_URL = os.environ.get("EPG_URL", "https://epg.io.vn/epg.xml")
 VN_TZ                = timezone(timedelta(hours=7))
 SELF_PING_INTERVAL   = 240   # seconds
 PREFETCH_INTERVAL    = 300   # seconds — refresh cache every 5 minutes
+LIVE_PLAYLIST_INTERVAL = 60  # seconds — lists that contain live matches
+LIVE_REFRESH_WAIT    = 8     # seconds a request waits before serving the old list
 PHALANG_PLAYLIST_INTERVAL = max(
-    30, int(os.environ.get("PHALANG_PLAYLIST_INTERVAL", "120"))
+    30, int(os.environ.get("PHALANG_PLAYLIST_INTERVAL", "60"))
 )  # seconds — discover new/upcoming matches
 PHALANG_STREAM_CACHE_TTL = max(
     5, int(os.environ.get("PHALANG_STREAM_CACHE_TTL", "30"))
@@ -133,7 +135,7 @@ PHALANG_PREWARM_WAIT = max(
     0, min(3, int(os.environ.get("PHALANG_PREWARM_WAIT", "1")))
 )  # seconds allowed during playlist refresh; unfinished matches use resolver fallback
 PHALANG_STREAM_KV_TTL = max(
-    60, min(600, int(os.environ.get("PHALANG_STREAM_KV_TTL", "180")))
+    60, min(600, int(os.environ.get("PHALANG_STREAM_KV_TTL", "60")))
 )  # shared resolver URL cache; enough to bridge the kickoff window
 PHALANG_STREAM_KV_TIMEOUT = max(
     0.2, min(2.0, float(os.environ.get("PHALANG_STREAM_KV_TIMEOUT", "0.7")))
@@ -322,7 +324,7 @@ def _match_logo_parts(match: dict, provider: str) -> tuple[str, str, str, str, s
     return home_logo, league_logo, away_logo, home_name, league_name, away_name
 
 
-MATCH_LOGO_RENDER_VERSION = "9"
+MATCH_LOGO_RENDER_VERSION = "10"
 
 
 def _composite_match_logo_url(match: dict, provider: str, parts: str) -> str:
@@ -354,7 +356,7 @@ _phalang_api_cache  = {"url": PHALANG_API_URL,   "discovered_at": 0}
 # ─── Playlist content cache ───────────────────────────────────────────────────
 def _empty_entry():
     return {"content": None, "gz": None, "built_at": 0,
-            "lock": threading.Lock()}
+            "etag": "", "repaired_for": None, "lock": threading.Lock()}
 
 _playlist_cache = {
     "combined": _empty_entry(),
@@ -374,7 +376,6 @@ _refresh_lock = threading.Lock()
 _refresh_in_progress = False
 
 _stale_refresh_lock = threading.Lock()
-_stale_refresh_keys = set()
 
 _source_refresh_locks = {
     key: threading.Lock()
@@ -1153,7 +1154,7 @@ def _fetch_phalang_matches() -> list:
                 url,
                 json=payload,
                 headers=_PHALANG_HEADERS,
-                timeout=20,
+                timeout=6,
             )
             resp.raise_for_status()
             data = resp.json()
@@ -1207,7 +1208,8 @@ def _phalang_is_active(match: dict) -> bool:
     if not blv:
         return False
     start_str = match.get("start_date", "")
-    if start_str:
+    # A live match is never dropped for its age, the same rule as Giờ Vàng.
+    if start_str and not match.get("is_live"):
         try:
             dt = datetime.fromisoformat(start_str)
             elapsed = time.time() - dt.timestamp()
@@ -1603,23 +1605,38 @@ def _build_phalang_lines(matches: list, use_prewarmed_live: bool = False) -> lis
 def _fetch_phalang_playlist_lines() -> list:
     matches = _fetch_phalang_matches()
     _prewarm_phalang_matches(matches)
-    return _build_phalang_lines(matches, use_prewarmed_live=True)
+    # Always link through the resolver so each channel open gets a current URL.
+    return _build_phalang_lines(matches)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Dekiki (GitHub-hosted static list)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _fetch_dekiki_lines() -> list:
-    """Download the GitHub-hosted M3U, strip its header, return raw lines."""
-    resp = _http_session.get(DEKIKI_M3U_URL, timeout=20)
-    resp.raise_for_status()
-    lines = []
-    for line in resp.text.splitlines():
-        stripped = line.rstrip()
-        if not stripped or stripped.startswith("#EXTM3U"):
-            continue
-        lines.append(stripped)
+def _parse_dekiki(text: str) -> list:
+    lines = [
+        line.rstrip() for line in text.splitlines()
+        if line.strip() and not line.startswith("#EXTM3U")
+    ]
+    if not any(line.startswith("#EXTINF") for line in lines):
+        raise RuntimeError("dekiki playlist has no channels")
     return lines
+
+
+def _fetch_dekiki_lines() -> list:
+    """Download the M3U; on failure reuse the last good copy or the bundled file."""
+    try:
+        resp = _http_session.get(DEKIKI_M3U_URL, timeout=8)
+        resp.raise_for_status()
+        return _parse_dekiki(resp.text)
+    except Exception as exc:
+        app.logger.warning("dekiki download failed, using fallback: %s", exc)
+        _hydrate_from_cloudflare_kv("dekiki")
+        previous = _get_entry("dekiki")["content"]
+        if previous:
+            return _parse_dekiki(previous.decode("utf-8", errors="replace"))
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dekiki")
+        with open(path, encoding="utf-8-sig") as bundled:
+            return _parse_dekiki(bundled.read())
 
 def _refresh_source_playlist(key: str, skip_recent_seconds: int = 15) -> list:
     """Refresh one M3U source without waiting for unrelated event providers."""
@@ -1724,7 +1741,8 @@ def _repair_match_logo_urls(text: str) -> str:
 def _pack(text: str, built_at: float | None = None) -> dict:
     raw = text.encode("utf-8")
     gz = gzip.compress(raw, compresslevel=6)
-    return {"content": raw, "gz": gz, "built_at": built_at or time.time()}
+    return {"content": raw, "gz": gz, "built_at": built_at or time.time(),
+            "etag": hashlib.sha1(raw).hexdigest(), "repaired_for": None}
 
 
 def _store_local(key: str, text: str, built_at: float | None = None):
@@ -1919,28 +1937,41 @@ def _refresh_all_with_lock(blocking: bool = True) -> bool:
         _refresh_in_progress = False
         _refresh_lock.release()
 
-def _trigger_async_refresh(key: str) -> bool:
-    """Refresh stale data in the background while serving the last good body."""
-    with _stale_refresh_lock:
-        if key in _stale_refresh_keys:
-            return False
-        _stale_refresh_keys.add(key)
+_stale_refresh_threads = {}
+_stale_refresh_started = {}
+
+
+def _refresh_and_wait(key: str) -> bool:
+    """Refresh a stale list, sharing one worker between concurrent requests.
+
+    Returns True when a newer list is ready. A slow or failing source leaves
+    the last good body in place.
+    """
+    built_before = _get_entry(key)["built_at"]
 
     def worker():
         try:
             if key == "combined":
-                _refresh_all_with_lock(blocking=False)
+                _refresh_all_with_lock(blocking=True)
             else:
                 _refresh_source_playlist(key)
         except Exception as exc:
             with _source_timing_lock:
                 _source_refresh_errors[key] = f"{type(exc).__name__}: {exc}"[:300]
-        finally:
-            with _stale_refresh_lock:
-                _stale_refresh_keys.discard(key)
 
-    threading.Thread(target=worker, daemon=True, name=f"refresh-{key}").start()
-    return True
+    with _stale_refresh_lock:
+        thread = _stale_refresh_threads.get(key)
+        if thread is None or not thread.is_alive():
+            # Do not retry a failing source on every request.
+            if time.monotonic() - _stale_refresh_started.get(key, -1e9) < 15:
+                return False
+            thread = threading.Thread(target=worker, daemon=True, name=f"refresh-{key}")
+            _stale_refresh_threads[key] = thread
+            _stale_refresh_started[key] = time.monotonic()
+            thread.start()
+
+    thread.join(LIVE_REFRESH_WAIT)
+    return _get_entry(key)["built_at"] > built_before
 
 def _prefetch_loop():
     time.sleep(3)
@@ -1958,12 +1989,16 @@ def _get_entry(key: str):
             "content": entry["content"],
             "gz": entry["gz"],
             "built_at": entry["built_at"],
+            "etag": entry["etag"],
+            "repaired_for": entry["repaired_for"],
         }
 
 
 def _playlist_refresh_interval(key: str) -> int:
     if key == "phalang":
         return PHALANG_PLAYLIST_INTERVAL
+    if key in ("combined", "giovang"):
+        return LIVE_PLAYLIST_INTERVAL
     return PREFETCH_INTERVAL
 
 
@@ -1985,16 +2020,22 @@ def _m3u_response(key: str, filename: str) -> Response:
             if repaired_text != cached_text:
                 _store("combined", repaired_text)
                 entry = _get_entry(key)
-    if key in ("phalang", "giovang") and entry["content"] is not None:
+    base_url = _get_server_base_url()
+    if (
+        key in ("phalang", "giovang")
+        and entry["content"] is not None
+        and entry["repaired_for"] != base_url
+    ):
         cached_text = entry["content"].decode("utf-8", errors="replace")
         repaired_text = _repair_match_logo_urls(cached_text)
         if key == "phalang":
             repaired_text = _repair_phalang_playlist_urls(repaired_text)
         if repaired_text != cached_text:
             _store(key, repaired_text)
-            entry = _get_entry(key)
+        with _playlist_cache[key]["lock"]:
+            _playlist_cache[key]["repaired_for"] = base_url
+        entry = _get_entry(key)
     refresh_error = ""
-    refresh_scheduled = False
     did_refresh = False
     cache_age = time.time() - entry["built_at"] if entry["content"] is not None else None
     refresh_interval = _playlist_refresh_interval(key)
@@ -2019,13 +2060,18 @@ def _m3u_response(key: str, filename: str) -> Response:
                 mimetype="text/plain",
             )
     elif needs_refresh:
-        # Serve the last good playlist immediately; refresh it once in background.
-        refresh_scheduled = _trigger_async_refresh(key)
+        did_refresh = _refresh_and_wait(key)
 
     entry = _get_entry(key)
     use_gzip = "gzip" in request.headers.get("Accept-Encoding", "") and entry["gz"] is not None
     body = entry["gz"] if use_gzip else entry["content"]
-    resp = Response(body, mimetype="application/x-mpegurl")
+    not_modified = request.if_none_match.contains_weak(entry["etag"])
+    resp = Response(
+        b"" if not_modified else body,
+        status=304 if not_modified else 200,
+        mimetype="application/x-mpegurl",
+    )
+    resp.set_etag(entry["etag"], weak=True)
     resp.headers["Cache-Control"]       = _PLAYLIST_CACHE_CONTROL
     resp.headers["Pragma"]              = "no-cache"
     resp.headers["Expires"]             = "0"
@@ -2036,8 +2082,6 @@ def _m3u_response(key: str, filename: str) -> Response:
     resp.headers["X-Playlist-Built-At"] = str(int(entry["built_at"]))
     if did_refresh:
         cache_state = "refreshed"
-    elif refresh_scheduled:
-        cache_state = "stale-refreshing"
     elif needs_refresh:
         cache_state = "stale"
     else:
@@ -2045,7 +2089,7 @@ def _m3u_response(key: str, filename: str) -> Response:
     resp.headers["X-Playlist-Cache"] = cache_state
     if refresh_error:
         resp.headers["X-Playlist-Refresh-Error"] = refresh_error
-    if use_gzip:
+    if use_gzip and not not_modified:
         resp.headers["Content-Encoding"] = "gzip"
     return resp
 
@@ -2454,29 +2498,29 @@ def _draw_match_logo_badge(canvas, center, diameter: int, url: str, name: str) -
 def _build_match_logo_png(home_url: str, league_url: str, away_url: str,
                           home_name: str, league_name: str, away_name: str,
                           logo_status: list[str] | None = None) -> bytes:
-    width, height = 1920, 1080
+    width, height = 640, 360
     canvas = Image.new("RGBA", (width, height), (11, 11, 17, 255))
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle(
-        (36, 36, width - 36, height - 36),
-        radius=120,
+        (12, 12, width - 12, height - 12),
+        radius=40,
         fill=(255, 255, 255, 255),
     )
     blue = (5, 128, 245, 255)
     cyan = (5, 203, 193, 255)
     frame_accents = (
-        (blue, ((120, 50), (740, 50), (704, 84), (86, 84))),
-        (cyan, ((1100, 50), (1560, 50), (1526, 84), (1066, 84))),
-        (blue, ((1732, 50), (1828, 50), (1796, 84), (1700, 84))),
-        (blue, ((86, 996), (600, 996), (568, 1030), (120, 1030))),
-        (cyan, ((1140, 996), (1828, 996), (1796, 1030), (1106, 1030))),
+        (blue, ((40, 17), (247, 17), (235, 28), (29, 28))),
+        (cyan, ((367, 17), (520, 17), (509, 28), (355, 28))),
+        (blue, ((577, 17), (609, 17), (599, 28), (567, 28))),
+        (blue, ((29, 332), (200, 332), (189, 343), (40, 343))),
+        (cyan, ((380, 332), (609, 332), (599, 343), (369, 343))),
     )
     for color, points in frame_accents:
         draw.polygon(points, fill=color)
     status = [
-        _draw_match_logo_badge(canvas, (400, 540), 560, home_url, home_name),
-        _draw_match_logo_badge(canvas, (960, 540), 360, league_url, league_name),
-        _draw_match_logo_badge(canvas, (1520, 540), 560, away_url, away_name),
+        _draw_match_logo_badge(canvas, (133, 180), 187, home_url, home_name),
+        _draw_match_logo_badge(canvas, (320, 180), 120, league_url, league_name),
+        _draw_match_logo_badge(canvas, (507, 180), 187, away_url, away_name),
     ]
     if logo_status is not None:
         logo_status.extend(status)
@@ -2485,20 +2529,36 @@ def _build_match_logo_png(home_url: str, league_url: str, away_url: str,
     return output.getvalue()
 
 
+_match_logo_png_cache: dict = {}
+_match_logo_png_cache_lock = threading.Lock()
+_MATCH_LOGO_PNG_CACHE_MAXSIZE = 64
+
+
 @app.route("/match-logo.png")
 def match_logo_png():
     """Return a raster match mark for IPTV clients that cannot render SVG."""
     args = request.args
-    logo_status: list[str] = []
-    png = _build_match_logo_png(
-        _safe_logo_source(args.get("home")),
-        _safe_logo_source(args.get("league")),
-        _safe_logo_source(args.get("away")),
+    key = (
+        *(_safe_logo_source(args.get(n)) for n in ("home", "league", "away")),
         args.get("home_name", "Home")[:80],
         args.get("league_name", "League")[:80],
         args.get("away_name", "Away")[:80],
-        logo_status,
     )
+    now = time.monotonic()
+    with _match_logo_png_cache_lock:
+        cached = _match_logo_png_cache.get(key)
+    if cached and cached[0] > now:
+        _, png, logo_status = cached
+    else:
+        logo_status = []
+        png = _build_match_logo_png(*key, logo_status)
+        # Keep fallback images only briefly so failed logos are retried.
+        ttl = 3600 if all(status == "ok" for status in logo_status) else 15
+        with _match_logo_png_cache_lock:
+            _match_logo_png_cache.pop(key, None)
+            _match_logo_png_cache[key] = (now + ttl, png, logo_status)
+            while len(_match_logo_png_cache) > _MATCH_LOGO_PNG_CACHE_MAXSIZE:
+                _match_logo_png_cache.pop(next(iter(_match_logo_png_cache)))
     response = Response(png, mimetype="image/png")
     if all(status == "ok" for status in logo_status):
         response.headers["Cache-Control"] = (
