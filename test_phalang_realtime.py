@@ -76,7 +76,7 @@ class PhaLangRealtimeTests(unittest.TestCase):
         self.assertEqual(live_pages, [1, 2])
         self.assertEqual(len(matches), 51)
 
-    def test_live_match_older_than_max_age_is_filtered_even_if_api_marks_live(self):
+    def test_live_match_older_than_max_age_is_kept_while_api_marks_live(self):
         now = datetime.now(timezone.utc)
         old_match = {
             "id": "stale-live",
@@ -84,16 +84,10 @@ class PhaLangRealtimeTests(unittest.TestCase):
             "start_date": (now - timedelta(hours=3)).isoformat(),
             "is_live": True,
         }
-        current_match = {
-            "id": "current-live",
-            "blv": "Commentator",
-            "start_date": (now - timedelta(minutes=30)).isoformat(),
-            "is_live": True,
-        }
+        ended_match = dict(old_match, id="ended", is_live=False)
 
-        with patch.object(main.time, "time", return_value=now.timestamp()):
-            self.assertFalse(main._phalang_is_active(old_match))
-            self.assertTrue(main._phalang_is_active(current_match))
+        self.assertTrue(main._phalang_is_active(old_match))
+        self.assertFalse(main._phalang_is_active(ended_match))
 
     def test_playlist_uses_stable_resolver_without_fetching_streams(self):
         matches = [
@@ -370,27 +364,27 @@ class PhaLangRealtimeTests(unittest.TestCase):
         self.assertIn("max-age=15", response.headers["Cache-Control"])
         self.assertIn("s-maxage=15", response.headers["Cache-Control"])
         result = Image.open(BytesIO(response.data))
-        self.assertEqual(result.size, (1920, 1080))
+        self.assertEqual(result.size, (640, 360))
         self.assertEqual(fetch.call_count, 3)
 
-    def test_match_logo_png_is_full_hd_with_larger_team_badges(self):
+    def test_match_logo_png_is_640x360_with_larger_team_badges(self):
         with patch.object(main, "_draw_match_logo_badge") as draw_badge:
             response = main.app.test_client().get("/match-logo.png")
 
         result = Image.open(BytesIO(response.data)).convert("RGB")
-        self.assertEqual(result.size, (1920, 1080))
+        self.assertEqual(result.size, (640, 360))
         self.assertEqual(
             [call.args[2] for call in draw_badge.call_args_list],
-            [560, 360, 560],
+            [187, 120, 187],
         )
         self.assertEqual(
             [call.args[1] for call in draw_badge.call_args_list],
-            [(400, 540), (960, 540), (1520, 540)],
+            [(133, 180), (320, 180), (507, 180)],
         )
         self.assertEqual(result.getpixel((10, 10)), (11, 11, 17))
-        self.assertEqual(result.getpixel((960, 160)), (255, 255, 255))
-        self.assertEqual(result.getpixel((200, 60)), (5, 128, 245))
-        self.assertEqual(main.MATCH_LOGO_RENDER_VERSION, "9")
+        self.assertEqual(result.getpixel((320, 53)), (255, 255, 255))
+        self.assertEqual(result.getpixel((67, 20)), (5, 128, 245))
+        self.assertEqual(main.MATCH_LOGO_RENDER_VERSION, "10")
 
     def test_live_phalang_logo_hosts_use_larger_source_images(self):
         self.assertIn("thumb.wikimedia.org", main._LOGO_IMAGE_ALLOWED_HOSTS)
@@ -552,14 +546,14 @@ class PhaLangRealtimeTests(unittest.TestCase):
         repaired = main._repair_match_logo_urls(cached)
         self.assertIn("/match-logo.png?", repaired)
         self.assertNotIn("/match-logo.svg?", repaired)
-        self.assertIn("home=x&v=9", repaired)
+        self.assertIn("home=x&v=10", repaired)
 
         old_png = (
             '#EXTINF:-1 tvg-logo="https://iptv.example/match-logo.png'
             '?home=x&v=4",Match\n'
         )
         repaired_png = main._repair_match_logo_urls(old_png)
-        self.assertIn("home=x&v=9", repaired_png)
+        self.assertIn("home=x&v=10", repaired_png)
         self.assertNotIn("v=4", repaired_png)
 
     def test_match_logo_svg_embeds_the_three_logos_in_order(self):
