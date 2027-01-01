@@ -1128,10 +1128,86 @@ _PHALANG_HEADERS = {
 
 
 def _get_phalang_api_url() -> str:
-    return PHALANG_API_URL.rstrip("/")
+    return _phalang_api_cache["url"].rstrip("/")
+
+
+# Only addresses of this shape are ever accepted from a scraped page.
+_PHALANG_API_PATTERN = re.compile(r"https://api\.plapi\d+\.com")
+_PHALANG_DISCOVERY_COOLDOWN = 300
+_phalang_discovery_lock = threading.Lock()
+
+
+def _phalang_api_works(api: str) -> bool:
+    try:
+        resp = _http_session.post(
+            f"{api}/matches/graph",
+            json={"limit": 1, "page": 1, "order_asc": "start_date", "queries": []},
+            headers=_PHALANG_HEADERS,
+            timeout=4,
+        )
+        resp.raise_for_status()
+        return isinstance(resp.json().get("data"), list)
+    except Exception:
+        return False
+
+
+def _phalang_api_candidates():
+    """Yield API addresses named in the PhaLang web pages and their scripts."""
+    deadline = time.monotonic() + 10
+    seen = set()
+    for site in (PHALANG_LIVE_FRONTEND, PHALANG_FRONTEND_URL):
+        try:
+            page = _http_session.get(site, timeout=4)
+            page.raise_for_status()
+        except Exception:
+            continue
+        scripts = re.findall(r"""(?:src|href)=["']([^"']+\.js(?:\?[^"']*)?)["']""", page.text)
+        texts = [page.text]
+        for src in [None, *scripts[:20]]:
+            if time.monotonic() > deadline:
+                return
+            if src is not None:
+                try:
+                    texts = [_http_session.get(urljoin(page.url, src), timeout=4).text]
+                except Exception:
+                    continue
+            for found in _PHALANG_API_PATTERN.findall(texts[0]):
+                if found not in seen:
+                    seen.add(found)
+                    yield found
+
+
+def _rediscover_phalang_api(failed: str) -> bool:
+    """Switch to a working API address. True when the address has changed."""
+    with _phalang_discovery_lock:
+        if _get_phalang_api_url() != failed:
+            return True
+        if time.time() - _phalang_api_cache["discovered_at"] < _PHALANG_DISCOVERY_COOLDOWN:
+            return False
+        _phalang_api_cache["discovered_at"] = time.time()
+        for candidate in _phalang_api_candidates():
+            if candidate != failed and _phalang_api_works(candidate):
+                _phalang_api_cache["url"] = candidate
+                app.logger.warning("PhaLang API changed to %s", candidate)
+                return True
+        return False
+
+
+def _with_phalang_discovery(call):
+    failed = _get_phalang_api_url()
+    try:
+        return call()
+    except (requests.RequestException, ValueError, RuntimeError):
+        if not _rediscover_phalang_api(failed):
+            raise
+        return call()
 
 
 def _fetch_phalang_matches() -> list:
+    return _with_phalang_discovery(_fetch_phalang_matches_once)
+
+
+def _fetch_phalang_matches_once() -> list:
     api = _get_phalang_api_url()
     url = f"{api}/matches/graph"
 
@@ -1221,6 +1297,10 @@ def _phalang_is_active(match: dict) -> bool:
 
 
 def _fetch_phalang_stream(match_id: str) -> str:
+    return _with_phalang_discovery(lambda: _fetch_phalang_stream_once(match_id))
+
+
+def _fetch_phalang_stream_once(match_id: str) -> str:
     api = _get_phalang_api_url()
     try:
         resp = _http_session.get(f"{api}/match/{match_id}/live",
@@ -2190,7 +2270,7 @@ def status_json():
         },
         "sources": {
             "giovang_tv": {"api": _giovang_api_cache.get("host"), "status": source_states["giovang"]},
-            "phalang_tv": {"api": PHALANG_API_URL,                 "status": source_states["phalang"]},
+            "phalang_tv": {"api": _get_phalang_api_url(),          "status": source_states["phalang"]},
             "dekiki_tv":  {"api": "github-static",                "status": source_states["dekiki"]},
         },
         "giovang_detail": {
@@ -2708,7 +2788,7 @@ def index():
         f"<p>🟢 Giờ Vàng TV: <strong>{giovang_count} kênh</strong>"
         f"&nbsp;|&nbsp; <code>{_giovang_api_cache['host']}</code></p>"
         f"<p>🟢 PhaLang TV: <strong>{phalang_count} kênh</strong>"
-        f"&nbsp;|&nbsp; <code>{PHALANG_API_URL}</code></p>"
+        f"&nbsp;|&nbsp; <code>{_get_phalang_api_url()}</code></p>"
          f"<p>📡 Kênh TV (dekiki): <strong>{dekiki_count} kênh</strong></p>"
         f"<p>📻 EPG: <a href='{EPG_URL}' target='_blank'>{EPG_URL}</a></p>"
         f"{err_html}"
